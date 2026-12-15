@@ -1,42 +1,38 @@
 # CouldZero
 
-Прокси-клиент для Windows. Добавьте свой SOCKS5 или HTTP-прокси, выберите правила и включите подключение одной кнопкой. Трафик перехватывается через Wintun.
+CouldZero is a Windows client for your SOCKS5 or HTTP CONNECT proxy. Add your server, choose routing rules, and connect with one click. It uses Wintun to capture traffic.
 
-## Возможности
+## Features
 
-- Профили SOCKS5 и HTTP CONNECT, в том числе с логином и паролем. Адрес можно вставить одной строкой, например `socks5://proxy.example.com:1080`.
-- Правила по приложениям, доменам, IPv4-адресам, подсетям и портам. Для каждого правила можно выбрать прокси, прямое подключение или блокировку.
-- Готовые наборы правил для Discord, YouTube, Telegram и других сервисов. Соединения видны во вкладке «Лог».
+- SOCKS5 and HTTP CONNECT profiles with optional username and password authentication.
+- Routing rules by app, domain, IPv4 address, subnet, or port. Send matching traffic through a proxy, route it directly, or block it.
+- Built-in rule sets for Discord, YouTube, Telegram, and other services, plus a live connection log.
 
-Туннель обрабатывает IPv4 TCP и DNS-запросы по UDP. Настройки хранятся в `%APPDATA%\CouldZero\config.json`.
+The tunnel handles IPv4 TCP and DNS queries over UDP. Settings are stored in `%APPDATA%\CouldZero\config.json`.
 
-## Скачать
+## Download
 
-Скачайте и распакуйте ZIP для Windows 10/11 x64. В архиве уже есть `wintun.dll`. [Релизы CouldZero](https://github.com/couldearon/CouldZero/releases/latest).
+Download and extract the [Windows x64 ZIP](https://github.com/couldearon/CouldZero/releases/latest). It includes `wintun.dll` and works on Windows 10 and 11.
 
-## Запуск
+1. Run `CouldZero.exe` and approve the administrator prompt for Wintun.
+2. Add and select your proxy on the home tab.
+3. For selective routing, enable rules-only mode and add your rules or enable a preset on the rules tab.
+4. Return to the home tab and click Connect.
 
-1. Запустите `CouldZero.exe` и подтвердите запрос прав администратора для Wintun.
-2. На вкладке **Главная** добавьте свой прокси и выберите его.
-3. Для выборочной маршрутизации включите **Только по правилам**. На вкладке **Правила** создайте свои правила или включите готовый набор в разделе **Лучшее**.
-4. На вкладке **Главная** нажмите **Подключить**.
+## Build from source
 
-## Сборка из исходников
-
-Нужны Windows 10/11 x64, Rust для `x86_64-pc-windows-msvc` и Visual Studio Build Tools с компонентом «Разработка классических приложений на C++». [Настройка Rust на Windows](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup).
-
-Соберите проект из корневой папки репозитория.
+Use Windows x64, the Rust `x86_64-pc-windows-msvc` toolchain, and Visual Studio Build Tools with the Desktop development with C++ workload. [Rust setup on Windows](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup).
 
 ```powershell
 cargo build --release --workspace --locked
 ```
 
-Положите `wintun/bin/amd64/wintun.dll` из архива Wintun рядом с `target\release\couldzero.exe`. [Скачать Wintun](https://www.wintun.net/).
+Copy `wintun/bin/amd64/wintun.dll` from the [Wintun download](https://www.wintun.net/) next to `target\release\couldzero.exe`.
 
-## Тесты
+## Tests
 
 ```powershell
 cargo test --workspace --locked
 ```
 
-Лицензия MIT. См. [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).
