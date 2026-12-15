@@ -1,0 +1,9 @@
+/target
+*.exe
+*.dll
+*.pdb
+*.log
+config.json
+.env
+.env.*
+!.env.example
