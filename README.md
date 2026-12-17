@@ -8,7 +8,7 @@ CouldZero is a Windows client for your SOCKS5 or HTTP CONNECT proxy. Add your se
 - Routing rules by app, domain, IPv4 address, subnet, or port. Send matching traffic through a proxy, route it directly, or block it.
 - Built-in rule sets for Discord, YouTube, Telegram, and other services, plus a live connection log.
 
-The tunnel handles IPv4 TCP and DNS queries over UDP. Settings are stored in `%APPDATA%\CouldZero\config.json`.
+The IPv4 tunnel handles TCP, UDP, and ICMP echo (ping). Proxied UDP requires a SOCKS5 server with UDP ASSOCIATE support. Settings are stored in `%APPDATA%\CouldZero\config.json`.
 
 ## Download
 

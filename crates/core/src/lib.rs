@@ -7,3 +7,4 @@ pub mod proxy;
 pub mod rules;
 pub mod sni;
 pub mod tun_engine;
+pub mod zapret;
