@@ -8,11 +8,12 @@ use couldzero_core::config::{
 use couldzero_core::presets::SERVICE_PRESETS;
 use couldzero_core::proxy::test_proxy;
 use couldzero_core::tun_engine::{start_engine, EngineHandle, EngineSharedState};
+use couldzero_core::zapret::{is_zapret_running, stop_zapret, ZapretStopReport};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +73,13 @@ struct CouldZeroApp {
     log_filter: String,
     log_proxy_only: bool,
 
+    // Zapret conflict detector
+    zapret_running: bool,
+    zapret_dismissed: bool,
+    zapret_stopping: bool,
+    last_zapret_check: Option<Instant>,
+    zapret_stop_rx: Option<std::sync::mpsc::Receiver<ZapretStopReport>>,
+
     // System tray
     tray: tray::TrayController,
     force_quit: bool,
@@ -83,9 +91,13 @@ impl CouldZeroApp {
         load_windows_fonts(&cc.egui_ctx);
         apply_graphite_theme(&cc.egui_ctx);
 
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(2)
+            .worker_threads(workers)
+            .max_blocking_threads(32)
+            .thread_name("couldzero-io")
             .enable_all()
             .build()
             .expect("Failed to create Tokio runtime");
@@ -128,6 +140,11 @@ impl CouldZeroApp {
             rule_action: RuleAction::ActiveProxy,
             log_filter: String::new(),
             log_proxy_only: false,
+            zapret_running: is_zapret_running(),
+            zapret_dismissed: false,
+            zapret_stopping: false,
+            last_zapret_check: Some(Instant::now()),
+            zapret_stop_rx: None,
             tray: tray::TrayController::start(cc.egui_ctx.clone()),
             force_quit: false,
             window_hidden: false,
@@ -141,11 +158,41 @@ impl CouldZeroApp {
         }
     }
 
+    fn refresh_zapret_if_needed(&mut self, force: bool) {
+        if self.zapret_dismissed || self.zapret_stopping {
+            return;
+        }
+        if force
+            || self
+                .last_zapret_check
+                .map_or(true, |t| t.elapsed() >= Duration::from_secs(4))
+        {
+            self.zapret_running = is_zapret_running();
+            self.last_zapret_check = Some(Instant::now());
+        }
+    }
+
+    fn start_stop_zapret(&mut self, ctx: &egui::Context) {
+        if self.zapret_stopping {
+            return;
+        }
+        self.zapret_stopping = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.zapret_stop_rx = Some(rx);
+        let egui_ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let report = stop_zapret();
+            let _ = tx.send(report);
+            egui_ctx.request_repaint();
+        });
+    }
+
     fn toggle_engine(&mut self) {
         if let Some(mut handle) = self.engine.take() {
             handle.stop();
             self.status_message = "Отключено".to_string();
         } else {
+            self.refresh_zapret_if_needed(true);
             match start_engine(self.shared.clone(), self.rt.handle().clone()) {
                 Ok(handle) => {
                     self.engine = Some(handle);
@@ -203,6 +250,45 @@ impl CouldZeroApp {
                         );
                         if ui.button("Перезапустить от администратора").clicked() {
                             relaunch_as_admin();
+                        }
+                    });
+                });
+        }
+
+        if self.zapret_running && !self.zapret_dismissed {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgb(54, 38, 20))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(136, 92, 34)))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Включён Zapret — его нужно выключить.")
+                                .size(12.0)
+                                .color(Color32::from_rgb(238, 198, 120)),
+                        );
+                        let stop_label = if self.zapret_stopping {
+                            "Выключение..."
+                        } else {
+                            "Выключить"
+                        };
+                        let stop_btn = egui::Button::new(
+                            RichText::new(stop_label).size(12.0).color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(140, 52, 46));
+                        if ui
+                            .add_enabled(!self.zapret_stopping, stop_btn)
+                            .clicked()
+                        {
+                            self.start_stop_zapret(ui.ctx());
+                        }
+                        if ui
+                            .add_enabled(!self.zapret_stopping, egui::Button::new("Оставить"))
+                            .clicked()
+                        {
+                            self.zapret_dismissed = true;
                         }
                     });
                 });
@@ -449,12 +535,14 @@ impl CouldZeroApp {
             let results = Arc::clone(&self.test_results);
             results.lock().unwrap().insert(id, TestState::Testing);
             let phys = *self.shared.physical_if_index.lock();
+            let egui_ctx = ui.ctx().clone();
             self.rt.spawn(async move {
                 let state = match test_proxy(&p, phys).await {
                     Ok(dur) => TestState::Ok(dur),
                     Err(e) => TestState::Err(e.to_string()),
                 };
                 results.lock().unwrap().insert(id, state);
+                egui_ctx.request_repaint();
             });
         }
 
@@ -482,12 +570,14 @@ impl CouldZeroApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let paste_w = (ui.available_width() - 92.0).max(160.0);
-                    ui.add(
+                    let paste_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.quick_paste)
                             .desired_width(paste_w)
                             .hint_text("socks5://user:pass@host:port или host:port:user:pass"),
                     );
-                    if ui.button("Разобрать").clicked() {
+                    let enter_pressed =
+                        paste_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Разобрать").clicked() || enter_pressed {
                         if let Some(parsed) = ProxyProfile::parse_quick(&self.quick_paste) {
                             self.proxy_name = parsed.name;
                             self.proxy_proto = parsed.protocol;
@@ -496,7 +586,7 @@ impl CouldZeroApp {
                             self.proxy_user = parsed.username;
                             self.proxy_pass = parsed.password;
                             self.status_message = "Строка прокси распознана".to_string();
-                        } else {
+                        } else if !self.quick_paste.trim().is_empty() {
                             self.status_message = "Не удалось распознать формат строки".to_string();
                         }
                     }
@@ -561,6 +651,41 @@ impl CouldZeroApp {
 
                 ui.add_space(6.0);
                 if ui.button("Сохранить прокси").clicked() {
+                    // Auto-parse if user pasted full proxy string into quick_paste or host field directly
+                    if self.proxy_host.trim().is_empty() && !self.quick_paste.trim().is_empty() {
+                        if let Some(parsed) = ProxyProfile::parse_quick(&self.quick_paste) {
+                            if self.proxy_name.trim().is_empty() {
+                                self.proxy_name = parsed.name;
+                            }
+                            self.proxy_proto = parsed.protocol;
+                            self.proxy_host = parsed.host;
+                            self.proxy_port = parsed.port.to_string();
+                            if self.proxy_user.trim().is_empty() {
+                                self.proxy_user = parsed.username;
+                            }
+                            if self.proxy_pass.trim().is_empty() {
+                                self.proxy_pass = parsed.password;
+                            }
+                        }
+                    } else if self.proxy_host.contains(':') || self.proxy_host.contains('@') {
+                        if let Some(parsed) = ProxyProfile::parse_quick(&self.proxy_host) {
+                            if self.proxy_name.trim().is_empty() {
+                                self.proxy_name = parsed.name;
+                            }
+                            if self.proxy_host.contains("://") {
+                                self.proxy_proto = parsed.protocol;
+                            }
+                            self.proxy_host = parsed.host;
+                            self.proxy_port = parsed.port.to_string();
+                            if self.proxy_user.trim().is_empty() && !parsed.username.is_empty() {
+                                self.proxy_user = parsed.username;
+                            }
+                            if self.proxy_pass.trim().is_empty() && !parsed.password.is_empty() {
+                                self.proxy_pass = parsed.password;
+                            }
+                        }
+                    }
+
                     let host = self.proxy_host.trim().to_string();
                     let port = self.proxy_port.trim().parse::<u16>().unwrap_or(0);
                     if host.is_empty() || port == 0 {
@@ -1250,6 +1375,7 @@ impl eframe::App for CouldZeroApp {
             match action {
                 tray::TrayAction::Show => {
                     self.window_hidden = false;
+                    self.last_zapret_check = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1272,6 +1398,32 @@ impl eframe::App for CouldZeroApp {
             return;
         }
 
+        if let Some(rx) = &self.zapret_stop_rx {
+            match rx.try_recv() {
+                Ok(report) => {
+                    self.zapret_stop_rx = None;
+                    self.zapret_stopping = false;
+                    self.zapret_running = report.still_running;
+                    self.last_zapret_check = Some(Instant::now());
+                    self.status_message = if !report.still_running {
+                        "Zapret выключен".to_string()
+                    } else if report.access_denied {
+                        "Не удалось выключить Zapret — нужны права администратора".to_string()
+                    } else {
+                        "Не удалось выключить Zapret".to_string()
+                    };
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.zapret_stop_rx = None;
+                    self.zapret_stopping = false;
+                    self.refresh_zapret_if_needed(true);
+                }
+            }
+        }
+
+        self.refresh_zapret_if_needed(false);
+
         let is_testing = self
             .test_results
             .lock()
@@ -1282,6 +1434,8 @@ impl eframe::App for CouldZeroApp {
             ctx.request_repaint_after(Duration::from_millis(300));
         } else if self.engine.is_some() {
             ctx.request_repaint_after(Duration::from_millis(750));
+        } else if !self.zapret_dismissed {
+            ctx.request_repaint_after(Duration::from_secs(4));
         }
 
         egui::TopBottomPanel::top("top_bar")
