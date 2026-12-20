@@ -3,20 +3,24 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, ToSocketAddrs};
 use std::os::windows::io::AsRawSocket;
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::task::JoinSet;
 use windows_sys::Win32::Networking::WinSock::{
     setsockopt, tcp_keepalive, WSAIoctl, IPPROTO_IP, IP_UNICAST_IF, SIO_KEEPALIVE_VALS, SOCKET,
     SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF, SO_SNDBUF,
 };
 
 const PROXY_DNS_CACHE_TTL: Duration = Duration::from_secs(120);
+const PROXY_CONNECT_LIMIT: Duration = Duration::from_secs(8);
+const PROXY_ADDRESS_STAGGER: Duration = Duration::from_millis(200);
 const UDP_SOCKET_BUF_BYTES: i32 = 512 * 1024;
 
 // Pre-warmed proxy socket pool tuning: saves 3 RTTs on SOCKS5 (TCP + Greeting + Auth)
@@ -25,7 +29,13 @@ const WARM_POOL_TARGET_SIZE: usize = 4;
 const WARM_POOL_MAX_SIZE: usize = 6;
 const WARM_SOCKET_MAX_IDLE: Duration = Duration::from_secs(8);
 
-type ProxyAddrCacheMap = HashMap<(String, u16), (Vec<SocketAddr>, Instant)>;
+type ProxyDnsKey = (String, u16, Option<u32>);
+type ProxyLookup = OnceCell<Result<Vec<SocketAddr>, String>>;
+enum ProxyAddrEntry {
+    Cached(Vec<SocketAddr>, Instant),
+    Pending(Weak<ProxyLookup>),
+}
+type ProxyAddrCacheMap = HashMap<ProxyDnsKey, ProxyAddrEntry>;
 type ProtocolOverrideMap = HashMap<(String, u16), ProxyProtocol>;
 type WarmPoolKey = (String, u16, u8, String, String, Option<u32>);
 
@@ -61,14 +71,14 @@ fn record_protocol_override(proxy: &ProxyProfile, proto: ProxyProtocol) {
 
 struct WarmProxyPool {
     conns: Mutex<HashMap<WarmPoolKey, VecDeque<(TcpStream, Instant)>>>,
-    inflight_replenish: AtomicUsize,
+    replenish_slots: Semaphore,
 }
 
 impl WarmProxyPool {
     fn new() -> Self {
         Self {
             conns: Mutex::new(HashMap::new()),
-            inflight_replenish: AtomicUsize::new(0),
+            replenish_slots: Semaphore::const_new(WARM_POOL_TARGET_SIZE),
         }
     }
 
@@ -92,10 +102,8 @@ impl WarmProxyPool {
         let Some(q) = guard.get_mut(key) else {
             return (None, 0);
         };
-        while let Some((stream, ts)) = q.pop_front() {
-            if ts.elapsed() > WARM_SOCKET_MAX_IDLE {
-                continue;
-            }
+        q.retain(|(_, ts)| ts.elapsed() <= WARM_SOCKET_MAX_IDLE);
+        while let Some((stream, _)) = q.pop_back() {
             // Verify socket has not received unexpected EOF or stray bytes while idle
             let mut probe = [0u8; 1];
             match stream.try_read(&mut probe) {
@@ -109,8 +117,9 @@ impl WarmProxyPool {
         (None, 0)
     }
 
-    fn put(&self, key: WarmPoolKey, stream: TcpStream) {
+    fn put(&'static self, key: WarmPoolKey, stream: TcpStream) {
         let mut guard = self.conns.lock();
+        let start_cleanup = guard.is_empty();
         if guard.len() > 16 {
             guard.clear();
         }
@@ -119,6 +128,33 @@ impl WarmProxyPool {
         if q.len() < WARM_POOL_MAX_SIZE {
             q.push_back((stream, Instant::now()));
         }
+        // Only this task removes empty queues. A new insertion starts a timer
+        // exactly when the previous cleanup task has stopped owning the map.
+        if start_cleanup {
+            tokio::spawn(async move {
+                let mut delay = WARM_SOCKET_MAX_IDLE;
+                loop {
+                    tokio::time::sleep(delay).await;
+                    let Some(next) = self.expire_idle(Instant::now()) else {
+                        return;
+                    };
+                    delay = next;
+                }
+            });
+        }
+    }
+
+    fn expire_idle(&self, now: Instant) -> Option<Duration> {
+        let mut guard = self.conns.lock();
+        let mut next = WARM_SOCKET_MAX_IDLE;
+        guard.retain(|_, queue| {
+            queue.retain(|(_, ts)| now.saturating_duration_since(*ts) < WARM_SOCKET_MAX_IDLE);
+            if let Some((_, ts)) = queue.front() {
+                next = next.min(WARM_SOCKET_MAX_IDLE - now.saturating_duration_since(*ts));
+            }
+            !queue.is_empty()
+        });
+        (!guard.is_empty()).then_some(next)
     }
 
     fn trigger_replenish(
@@ -136,13 +172,10 @@ impl WarmProxyPool {
         if needed == 0 {
             return;
         }
-        let active = self.inflight_replenish.load(Ordering::Relaxed);
-        if active >= WARM_POOL_TARGET_SIZE {
-            return;
-        }
-        let to_spawn = needed.min(2).min(WARM_POOL_TARGET_SIZE - active);
-        for _ in 0..to_spawn {
-            self.inflight_replenish.fetch_add(1, Ordering::Relaxed);
+        for _ in 0..needed.min(2) {
+            let Ok(slot) = self.replenish_slots.try_acquire() else {
+                break;
+            };
             let p_clone = proxy.clone();
             tokio::spawn(async move {
                 let res = prepare_warm_proxy_stream(&p_clone, proto, phys_if).await;
@@ -150,7 +183,7 @@ impl WarmProxyPool {
                     let key = Self::make_key(&p_clone, proto, phys_if);
                     self.put(key, stream);
                 }
-                self.inflight_replenish.fetch_sub(1, Ordering::Relaxed);
+                drop(slot);
             });
         }
     }
@@ -307,29 +340,85 @@ async fn connect_to_proxy_server(
     proxy: &ProxyProfile,
     physical_if_index: Option<u32>,
 ) -> Result<(TcpStream, SocketAddr)> {
-    let addrs = resolve_proxy_addrs(&proxy.host, proxy.port, physical_if_index).await?;
+    let deadline = tokio::time::Instant::now() + PROXY_CONNECT_LIMIT;
+    let addrs = tokio::time::timeout_at(
+        deadline,
+        resolve_proxy_addrs(&proxy.host, proxy.port, physical_if_index),
+    )
+    .await
+    .context("Proxy DNS lookup timed out")??;
     let per_addr_timeout = if addrs.len() > 1 {
         Duration::from_secs(4)
     } else {
-        Duration::from_secs(8)
+        PROXY_CONNECT_LIMIT
     };
-
-    let mut last_err = None;
-    for (idx, addr) in addrs.iter().copied().enumerate() {
-        match connect_tcp_physical_timeout(addr, physical_if_index, per_addr_timeout).await {
-            Ok(stream) => {
-                if idx > 0 {
-                    promote_cached_proxy_addr(&proxy.host, proxy.port, addr);
-                }
-                return Ok((stream, addr));
+    let attempts = connect_proxy_addrs(&addrs, |addr| {
+        connect_tcp_physical_timeout(addr, physical_if_index, per_addr_timeout)
+    });
+    let cache_key = || {
+        (
+            proxy.host.trim().to_ascii_lowercase(),
+            proxy.port,
+            physical_if_index,
+        )
+    };
+    match tokio::time::timeout_at(deadline, attempts)
+        .await
+        .context("Proxy TCP connect timed out")
+        .and_then(|result| result)
+    {
+        Ok((stream, addr)) => {
+            if addrs.first() != Some(&addr) {
+                promote_cached_proxy_addr(&cache_key(), addr);
             }
-            Err(e) => last_err = Some(e),
+            Ok((stream, addr))
+        }
+        Err(err) => {
+            let key = cache_key();
+            let mut cache = proxy_dns_cache().write();
+            if matches!(cache.get(&key), Some(ProxyAddrEntry::Cached(ips, _)) if *ips == addrs) {
+                cache.remove(&key);
+            }
+            Err(err).with_context(|| {
+                format!("Failed to connect to proxy {}:{}", proxy.host, proxy.port)
+            })
         }
     }
+}
 
-    invalidate_proxy_addr_cache(&proxy.host, proxy.port);
-    Err(last_err.unwrap_or_else(|| anyhow!("No addresses resolved for proxy {}", proxy.host)))
-        .with_context(|| format!("Failed to connect to proxy {}:{}", proxy.host, proxy.port))
+// Race only TCP establishment, never authentication or application data.
+// Keep at most two sockets in flight. JoinSet cancels the loser on drop.
+async fn connect_proxy_addrs<F>(
+    addrs: &[SocketAddr],
+    connect: impl Fn(SocketAddr) -> F,
+) -> Result<(TcpStream, SocketAddr)>
+where
+    F: Future<Output = Result<TcpStream>> + Send + 'static,
+{
+    if let [addr] = addrs {
+        return Ok((connect(*addr).await?, *addr));
+    }
+    let mut remaining = addrs.iter().copied();
+    let mut active = JoinSet::new();
+    loop {
+        if let Some(addr) = remaining.next() {
+            let attempt = connect(addr);
+            active.spawn(async move { attempt.await.map(|stream| (stream, addr)) });
+        }
+        let completed = if active.len() == 1 && remaining.len() > 0 {
+            match tokio::time::timeout(PROXY_ADDRESS_STAGGER, active.join_next()).await {
+                Ok(result) => result,
+                Err(_) => continue,
+            }
+        } else {
+            active.join_next().await
+        };
+        match completed.context("No addresses resolved for proxy")?? {
+            Ok(winner) => return Ok(winner),
+            Err(err) if active.is_empty() && remaining.len() == 0 => return Err(err),
+            Err(_) => continue,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -356,21 +445,60 @@ pub async fn connect_via_proxy(
     pool.trigger_replenish(proxy.clone(), proto, physical_if_index, rem_idle);
 
     if let Some(mut warm_stream) = maybe_warm {
-        let warm_res = tokio::time::timeout(Duration::from_secs(6), async {
+        let warm = tokio::time::timeout(Duration::from_secs(6), async {
             match proto {
-                ProxyProtocol::Socks5 => socks5_send_connect(&mut warm_stream, target).await,
-                ProxyProtocol::Http => {
-                    http_connect_handshake(&mut warm_stream, proxy, target).await
+                ProxyProtocol::Socks5 => socks5_send_connect(&mut warm_stream, target).await?,
+                ProxyProtocol::Http => http_connect_handshake(&mut warm_stream, proxy, target).await?,
+            }
+            Ok::<_, anyhow::Error>(warm_stream)
+        });
+        tokio::pin!(warm);
+        if matches!(target, TargetAddr::Domain(_, 443) | TargetAddr::Ipv4(_, 443)) {
+            // Only race CONNECT. Application bytes go to the winning socket exactly once.
+            static BACKUPS: Semaphore = Semaphore::const_new(2);
+            tokio::select! {
+                result = &mut warm => {
+                    if let Ok(Ok(stream)) = result {
+                        return Ok(stream);
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(750)) => {
+                    if let Ok(_permit) = BACKUPS.try_acquire() {
+                        let fresh = connect_fresh(proxy, target, physical_if_index, proto);
+                        tokio::pin!(fresh);
+                        return tokio::select! {
+                            result = &mut warm => match result {
+                                Ok(Ok(stream)) => Ok(stream),
+                                _ => fresh.await,
+                            },
+                            result = &mut fresh => match result {
+                                Ok(stream) => Ok(stream),
+                                Err(err) => match warm.await {
+                                    Ok(Ok(stream)) => Ok(stream),
+                                    _ => Err(err),
+                                },
+                            },
+                        };
+                    }
+                    if let Ok(Ok(stream)) = warm.await {
+                        return Ok(stream);
+                    }
                 }
             }
-        })
-        .await;
-        if let Ok(Ok(())) = warm_res {
-            return Ok(warm_stream);
+        } else if let Ok(Ok(stream)) = warm.await {
+            return Ok(stream);
         }
-        // If warm socket expired on server side, fall through seamlessly to fresh connection
     }
+    connect_fresh(proxy, target, physical_if_index, proto).await
+}
 
+async fn connect_fresh(
+    proxy: &ProxyProfile,
+    target: &TargetAddr,
+    physical_if_index: Option<u32>,
+    proto: ProxyProtocol,
+) -> Result<TcpStream> {
+    let pool = warm_proxy_pool();
     // 2. Cold path with automatic SOCKS5 <-> HTTP protocol mismatch recovery
     let (mut stream, proxy_addr) = connect_to_proxy_server(proxy, physical_if_index).await?;
     let res = tokio::time::timeout(
@@ -381,10 +509,7 @@ pub async fn connect_via_proxy(
     .context("Proxy handshake timed out (8s)")?;
 
     match res {
-        Ok(()) => {
-            pool.trigger_replenish(proxy.clone(), proto, physical_if_index, rem_idle);
-            Ok(stream)
-        }
+        Ok(()) => Ok(stream),
         Err(HandshakeMismatch::ServerIsHttp) => {
             record_protocol_override(proxy, ProxyProtocol::Http);
             let mut fallback = connect_tcp_physical(proxy_addr, physical_if_index).await?;
@@ -440,21 +565,15 @@ async fn handshake_detecting_mismatch(
     }
 }
 
-fn promote_cached_proxy_addr(host: &str, port: u16, working: SocketAddr) {
-    let key = (host.trim().to_ascii_lowercase(), port);
+fn promote_cached_proxy_addr(key: &ProxyDnsKey, working: SocketAddr) {
     let mut guard = proxy_dns_cache().write();
-    if let Some((addrs, _)) = guard.get_mut(&key) {
+    if let Some(ProxyAddrEntry::Cached(addrs, _)) = guard.get_mut(key) {
         if let Some(pos) = addrs.iter().position(|&a| a == working) {
             if pos > 0 {
                 addrs.swap(0, pos);
             }
         }
     }
-}
-
-fn invalidate_proxy_addr_cache(host: &str, port: u16) {
-    let key = (host.trim().to_ascii_lowercase(), port);
-    proxy_dns_cache().write().remove(&key);
 }
 
 async fn resolve_proxy_addrs(
@@ -473,16 +592,63 @@ async fn resolve_proxy_addrs(
         ))]);
     }
 
-    let key = (trimmed.to_ascii_lowercase(), port);
-    {
-        let guard = proxy_dns_cache().read();
-        if let Some((addrs, ts)) = guard.get(&key) {
-            if ts.elapsed() <= PROXY_DNS_CACHE_TTL && !addrs.is_empty() {
+    let key = (trimmed.to_ascii_lowercase(), port, physical_if_index);
+    cached_proxy_lookup(key, lookup_proxy_addrs(trimmed, port, physical_if_index)).await
+}
+
+async fn cached_proxy_lookup(
+    key: ProxyDnsKey,
+    resolve: impl Future<Output = Result<Vec<SocketAddr>>>,
+) -> Result<Vec<SocketAddr>> {
+    let lookup = {
+        let mut cache = proxy_dns_cache().write();
+        let pending = match cache.get(&key) {
+            Some(ProxyAddrEntry::Cached(addrs, ts)) if ts.elapsed() <= PROXY_DNS_CACHE_TTL => {
                 return Ok(addrs.clone());
             }
+            Some(ProxyAddrEntry::Pending(weak)) => weak.upgrade(),
+            _ => None,
+        };
+        if let Some(lookup) = pending {
+            lookup
+        } else {
+            if cache.len() >= 128 {
+                cache.retain(|_, entry| match entry {
+                    ProxyAddrEntry::Cached(_, ts) => ts.elapsed() <= PROXY_DNS_CACHE_TTL,
+                    ProxyAddrEntry::Pending(weak) => weak.strong_count() != 0,
+                });
+            }
+            let lookup = Arc::new(ProxyLookup::new());
+            cache.insert(
+                key.clone(),
+                ProxyAddrEntry::Pending(Arc::downgrade(&lookup)),
+            );
+            lookup
         }
-    }
+    };
+    // If the caller doing the lookup is cancelled, OnceCell lets a waiter
+    // take over. With no remaining waiters the weak entry can be replaced.
+    lookup
+        .get_or_init(|| async {
+            let result = resolve.await.map_err(|err| format!("{err:#}"));
+            let mut cache = proxy_dns_cache().write();
+            if let Ok(addrs) = &result {
+                cache.insert(key, ProxyAddrEntry::Cached(addrs.clone(), Instant::now()));
+            } else {
+                cache.remove(&key);
+            }
+            result
+        })
+        .await
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
 
+async fn lookup_proxy_addrs(
+    trimmed: &str,
+    port: u16,
+    physical_if_index: Option<u32>,
+) -> Result<Vec<SocketAddr>> {
     let mut resolved = Vec::new();
     if let Some(if_idx) = physical_if_index {
         if let Ok(ips) = resolve_ipv4_via_physical_dns(trimmed, if_idx).await {
@@ -507,13 +673,6 @@ async fn resolve_proxy_addrs(
         .await??;
     }
 
-    {
-        let mut guard = proxy_dns_cache().write();
-        if guard.len() > 128 {
-            guard.retain(|_, (_, ts)| ts.elapsed() <= PROXY_DNS_CACHE_TTL);
-        }
-        guard.insert(key, (resolved.clone(), Instant::now()));
-    }
     Ok(resolved)
 }
 
@@ -935,7 +1094,7 @@ fn byte_at(a: &[u8], b: &[u8], idx: usize) -> u8 {
 /// RFC 1928 SOCKS5 `UDP ASSOCIATE` session keeping the TCP control socket alive
 /// and relaying encapsulated UDP datagrams through the proxy's UDP endpoint.
 pub struct Socks5UdpRelay {
-    _ctrl_stream: TcpStream,
+    ctrl_stream: TcpStream,
     pub udp_socket: Arc<UdpSocket>,
     pub relay_addr: SocketAddr,
 }
@@ -982,10 +1141,23 @@ impl Socks5UdpRelay {
         .context("SOCKS5 UDP ASSOCIATE timed out")??;
 
         Ok(Self {
-            _ctrl_stream: ctrl_stream,
+            ctrl_stream,
             udp_socket,
             relay_addr,
         })
+    }
+
+    /// The UDP association ends when its TCP control connection is closed.
+    pub(crate) async fn wait_control_closed(&self) {
+        let mut buf = [0u8; 256];
+        while self.ctrl_stream.readable().await.is_ok() {
+            match self.ctrl_stream.try_read(&mut buf) {
+                Ok(0) => return,
+                Ok(_) => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            }
+        }
     }
 
     pub async fn send_datagram(&self, target: &TargetAddr, payload: &[u8]) -> Result<()> {
@@ -1091,6 +1263,137 @@ pub async fn test_proxy(proxy: &ProxyProfile, physical_if_index: Option<u32>) ->
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn staggered_connect_cancels_stalled_address_after_loopback_wins() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let stalled = SocketAddr::from(([127, 0, 0, 2], good.port()));
+        let addrs = [stalled, good];
+        let slot = Arc::new(Semaphore::new(1));
+        let attempts = connect_proxy_addrs(&addrs, |addr| {
+            let slot = Arc::clone(&slot);
+            async move {
+                if addr == stalled {
+                    let _held = slot.acquire().await.unwrap();
+                    return std::future::pending().await;
+                }
+                assert_eq!(slot.available_permits(), 0);
+                connect_tcp_physical(addr, None).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (stream, addr) = attempts.await.unwrap();
+            assert_eq!(addr, good);
+            assert_eq!(stream.peer_addr().unwrap(), good);
+            let _released = slot.acquire().await.unwrap();
+        })
+        .await
+        .expect("stalled TCP attempt was not cancelled");
+    }
+
+    #[tokio::test]
+    async fn concurrent_proxy_lookups_share_one_result_and_retry_failures() {
+        let key = ("shared.test".to_string(), 1080, None);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1080));
+        let first = cached_proxy_lookup(key.clone(), async {
+            tokio::task::yield_now().await;
+            Err(anyhow!("temporary lookup error"))
+        });
+        let second = cached_proxy_lookup(key.clone(), async {
+            panic!("another lookup was started for the same host");
+        });
+        let (first, second) = tokio::join!(biased; first, second);
+        assert_eq!(first.unwrap_err().to_string(), "temporary lookup error");
+        assert_eq!(second.unwrap_err().to_string(), "temporary lookup error");
+        let result = cached_proxy_lookup(key, async { Ok(vec![addr]) })
+            .await
+            .unwrap();
+        assert_eq!(result, [addr]);
+    }
+
+    #[tokio::test]
+    async fn proxy_lookup_waiter_takes_over_after_cancellation() {
+        let key = ("cancelled.test".to_string(), 1080, None);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1080));
+        let cancelled = async {
+            tokio::select! {
+                biased;
+                _ = cached_proxy_lookup(key.clone(), std::future::pending()) => unreachable!(),
+                _ = tokio::task::yield_now() => {}
+            }
+        };
+        let waiting = cached_proxy_lookup(key.clone(), async { Ok(vec![addr]) });
+        let (_, result) = tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(biased; cancelled, waiting)
+        })
+        .await
+        .expect("waiter was left blocked after cancellation");
+        assert_eq!(result.unwrap(), [addr]);
+    }
+
+    #[tokio::test]
+    async fn expired_warm_socket_is_closed_without_another_checkout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let pool = WarmProxyPool::new();
+        let key = (
+            "local".to_string(),
+            addr.port(),
+            0,
+            String::new(),
+            String::new(),
+            None,
+        );
+        let now = Instant::now();
+        pool.conns
+            .lock()
+            .insert(key, VecDeque::from([(stream, now)]));
+        assert_eq!(pool.expire_idle(now), Some(WARM_SOCKET_MAX_IDLE));
+        assert_eq!(pool.expire_idle(now + WARM_SOCKET_MAX_IDLE), None);
+        assert!(pool.conns.lock().is_empty());
+        let n = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut [0u8]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_idle_socks_connection_uses_fresh_https_tunnel() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy = ProxyProfile::new("test", ProxyProtocol::Socks5, "127.0.0.1", addr.port(), "", "");
+        let idle = TcpStream::connect(addr).await.unwrap();
+        let (mut stalled, _) = listener.accept().await.unwrap();
+        let key = WarmProxyPool::make_key(&proxy, proxy.protocol, None);
+        warm_proxy_pool().put(key, idle);
+        let server = async {
+            let mut request = [0; 10];
+            stalled.read_exact(&mut request).await.unwrap();
+            let (mut fresh, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            fresh.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            fresh.write_all(&[5, 0]).await.unwrap();
+            let mut retry = [0; 10];
+            fresh.read_exact(&mut retry).await.unwrap();
+            assert_eq!(request, retry);
+            fresh.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 1, 187]).await.unwrap();
+            assert_eq!(fresh.read_u8().await.unwrap(), 42);
+            assert_eq!(stalled.read(&mut request).await.unwrap(), 0);
+        };
+        let client = async {
+            let target = TargetAddr::Ipv4(Ipv4Addr::LOCALHOST, 443);
+            let mut stream = connect_via_proxy(&proxy, &target, None).await.unwrap();
+            stream.write_u8(42).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, client);
+        }).await.unwrap();
+    }
 
     #[test]
     fn encodes_and_decodes_socks5_udp_frames_and_rewrites_nat_relay_ip() {
@@ -1284,5 +1587,8 @@ mod tests {
         echo_task.await.unwrap();
         relay_task.await.unwrap();
         socks_ctrl.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), relay.wait_control_closed())
+            .await
+            .expect("UDP association did not observe the TCP control socket closing");
     }
 }

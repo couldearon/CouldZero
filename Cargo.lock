@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "couldzero"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -793,10 +793,11 @@ dependencies = [
 
 [[package]]
 name = "couldzero-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64",
+ "bytes",
  "chrono",
  "parking_lot",
  "serde",

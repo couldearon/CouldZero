@@ -34,7 +34,7 @@ struct TrayContext {
 
 pub struct TrayController {
     rx: mpsc::Receiver<TrayAction>,
-    tray_hwnd: Arc<AtomicIsize>,
+    tray_hwnd: mpsc::Receiver<isize>,
     app_hwnd: Arc<AtomicIsize>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -42,10 +42,9 @@ pub struct TrayController {
 impl TrayController {
     pub fn start(egui_ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
-        let tray_hwnd = Arc::new(AtomicIsize::new(0));
+        let (thread_tray_hwnd, tray_hwnd) = mpsc::channel();
         let app_hwnd = Arc::new(AtomicIsize::new(0));
 
-        let thread_tray_hwnd = Arc::clone(&tray_hwnd);
         let thread_app_hwnd = Arc::clone(&app_hwnd);
 
         let thread = std::thread::Builder::new()
@@ -83,7 +82,6 @@ impl TrayController {
                 ShowWindow(raw as HWND, SW_HIDE);
             }
         }
-        trim_working_set();
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
@@ -91,17 +89,10 @@ impl TrayController {
     }
 }
 
-pub fn trim_working_set() {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
-    unsafe {
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
-    }
-}
-
 impl Drop for TrayController {
     fn drop(&mut self) {
-        let raw = self.tray_hwnd.load(Ordering::Relaxed);
-        if raw != 0 {
+        // If exit races startup, wait for the HWND or for initialization to fail.
+        if let Ok(raw) = self.tray_hwnd.recv() {
             unsafe {
                 PostMessageW(raw as HWND, WM_TRAY_SHUTDOWN, 0, 0);
             }
@@ -127,7 +118,7 @@ fn show_app_window(app_hwnd: &AtomicIsize) {
 fn run_tray_loop(
     tx: mpsc::Sender<TrayAction>,
     egui_ctx: egui::Context,
-    tray_hwnd_out: Arc<AtomicIsize>,
+    tray_hwnd_out: mpsc::Sender<isize>,
     app_hwnd: Arc<AtomicIsize>,
 ) {
     unsafe {
@@ -175,9 +166,11 @@ fn run_tray_loop(
             return;
         }
 
-        // Store context pointer in GWLP_USERDATA via SetWindowLongPtrW? No extra import needed:
-        // pass via global or CREATESTRUCT in WM_NCCREATE. Instead, we handle WM_NCCREATE below!
-        tray_hwnd_out.store(hwnd as isize, Ordering::Relaxed);
+        if tray_hwnd_out.send(hwnd as isize).is_err() {
+            DestroyWindow(hwnd);
+            let _ = Box::from_raw(ctx_ptr);
+            return;
+        }
 
         let hicon = LoadIconW(hinstance, 1usize as *const u16);
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();

@@ -217,6 +217,16 @@ impl CompiledRules {
     }
 
     pub fn evaluate(&self, ctx: &ConnectionContext) -> RuleDecision {
+        self.evaluate_inner(ctx, false).expect("full evaluation always selects a route")
+    }
+
+    pub(crate) fn direct_without_hostname(&self, ctx: &ConnectionContext) -> bool {
+        debug_assert!(ctx.domain.is_none());
+        self.evaluate_inner(ctx, true)
+            .is_some_and(|d| d.action == RuleAction::Direct)
+    }
+
+    fn evaluate_inner(&self, ctx: &ConnectionContext, wait_for_domain: bool) -> Option<RuleDecision> {
         let mut name_buf = [0u8; 256];
         let mut path_buf = [0u8; 512];
         let mut dom_buf = [0u8; 256];
@@ -290,20 +300,23 @@ impl CompiledRules {
                     }
                 }
                 if !target_hit {
+                    if wait_for_domain && !rule.domain_targets.is_empty() {
+                        return None;
+                    }
                     continue;
                 }
             }
 
-            return RuleDecision {
+            return Some(RuleDecision {
                 rule_name: rule.rule_name.clone(),
                 action: rule.action.clone(),
-            };
+            });
         }
 
-        RuleDecision {
+        Some(RuleDecision {
             rule_name: "Default".to_string(),
             action: self.default_action.clone(),
-        }
+        })
     }
 
     pub fn resolve_dns_action(&self, qname: Option<&str>) -> RuleAction {

@@ -36,10 +36,16 @@ enum TestState {
     Err(String),
 }
 
+struct EngineTransition {
+    stopping: bool,
+    result: std::sync::mpsc::Receiver<anyhow::Result<Option<EngineHandle>>>,
+}
+
 struct CouldZeroApp {
     rt: tokio::runtime::Runtime,
     shared: EngineSharedState,
     engine: Option<EngineHandle>,
+    engine_transition: Option<EngineTransition>,
     active_tab: Tab,
     status_message: String,
     is_admin: bool,
@@ -114,6 +120,7 @@ impl CouldZeroApp {
             rt,
             shared,
             engine: None,
+            engine_transition: None,
             active_tab: Tab::Main,
             status_message: String::new(),
             is_admin: check_is_admin(),
@@ -187,22 +194,52 @@ impl CouldZeroApp {
         });
     }
 
-    fn toggle_engine(&mut self) {
-        if let Some(mut handle) = self.engine.take() {
-            handle.stop();
-            self.status_message = "Отключено".to_string();
-        } else {
-            self.refresh_zapret_if_needed(true);
-            match start_engine(self.shared.clone(), self.rt.handle().clone()) {
-                Ok(handle) => {
-                    self.engine = Some(handle);
-                    self.status_message = "Подключено (Wintun)".to_string();
-                }
-                Err(e) => {
-                    self.status_message = format!("Ошибка запуска: {e:#}");
-                }
-            }
+    fn toggle_engine(&mut self, ctx: &egui::Context) {
+        if self.engine_transition.is_some() || self.force_quit {
+            return;
         }
+        let engine = self.engine.take();
+        if engine.is_none() {
+            self.refresh_zapret_if_needed(true);
+        }
+        let (tx, result) = std::sync::mpsc::channel();
+        self.engine_transition = Some(EngineTransition {
+            stopping: engine.is_some(),
+            result,
+        });
+        self.status_message.clear();
+        ctx.request_repaint();
+        let shared = self.shared.clone();
+        let rt = self.rt.handle().clone();
+        let ctx = ctx.clone();
+        self.rt.spawn_blocking(move || {
+            let result = if let Some(mut handle) = engine {
+                handle.stop();
+                Ok(None)
+            } else {
+                start_engine(shared, rt).map(Some)
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_engine_transition(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(transition) = &self.engine_transition else {
+            return;
+        };
+        self.status_message = match transition.result.try_recv() {
+            Ok(Ok(Some(handle))) => {
+                self.engine = Some(handle);
+                "Подключено (Wintun)".to_string()
+            }
+            Ok(Ok(None)) => "Отключено".to_string(),
+            Ok(Err(e)) => format!("Ошибка запуска: {e:#}"),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => "Операция с туннелем прервана".to_string(),
+        };
+        self.engine_transition = None;
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -248,7 +285,13 @@ impl CouldZeroApp {
                                 .size(12.0)
                                 .color(Color32::from_rgb(238, 198, 120)),
                         );
-                        if ui.button("Перезапустить от администратора").clicked() {
+                        if ui
+                            .add_enabled(
+                                self.engine_transition.is_none(),
+                                egui::Button::new("Перезапустить от администратора"),
+                            )
+                            .clicked()
+                        {
                             relaunch_as_admin();
                         }
                     });
@@ -305,7 +348,8 @@ impl CouldZeroApp {
     }
 
     fn render_main_tab(&mut self, ui: &mut egui::Ui) {
-        let is_running = self.engine.is_some();
+        let is_running = self.engine.is_some()
+            || self.engine_transition.as_ref().is_some_and(|t| t.stopping);
         let active_proxy = self.shared.config.read().resolve_active_proxy().cloned();
         let active_proxy_id = active_proxy.as_ref().map(|p| p.id);
 
@@ -324,7 +368,8 @@ impl CouldZeroApp {
                     };
 
                     if ui
-                        .add(
+                        .add_enabled(
+                            self.engine_transition.is_none() && !self.force_quit,
                             egui::Button::new(
                                 RichText::new(btn_text).size(16.0).strong().color(Color32::WHITE),
                             )
@@ -334,12 +379,15 @@ impl CouldZeroApp {
                         )
                         .clicked()
                     {
-                        self.toggle_engine();
+                        self.toggle_engine(ui.ctx());
                     }
 
                     ui.add_space(8.0);
 
-                    let (state_text, state_color) = if is_running {
+                    let (state_text, state_color) = if let Some(t) = &self.engine_transition {
+                        let text = if t.stopping { "Отключение..." } else { "Подключение..." };
+                        (text, Color32::from_rgb(140, 145, 155))
+                    } else if is_running {
                         ("Туннель активен", Color32::from_rgb(84, 200, 124))
                     } else {
                         ("Отключено", Color32::from_rgb(140, 145, 155))
@@ -360,18 +408,17 @@ impl CouldZeroApp {
                     ui.add_space(10.0);
 
                     // Compact routing mode switch
-                    let mut mode_changed = false;
+                    let mut new_mode = None;
                     {
-                        let mut cfg = self.shared.config.write();
-                        let all_via_proxy = cfg.default_action == RuleAction::ActiveProxy;
+                        let all_via_proxy =
+                            self.shared.config.read().default_action == RuleAction::ActiveProxy;
                         ui.horizontal_wrapped(|ui| {
                             if ui
                                 .selectable_label(all_via_proxy, "Весь трафик через прокси")
                                 .clicked()
                                 && !all_via_proxy
                             {
-                                cfg.default_action = RuleAction::ActiveProxy;
-                                mode_changed = true;
+                                new_mode = Some(RuleAction::ActiveProxy);
                             }
                             ui.separator();
                             if ui
@@ -379,12 +426,12 @@ impl CouldZeroApp {
                                 .clicked()
                                 && all_via_proxy
                             {
-                                cfg.default_action = RuleAction::Direct;
-                                mode_changed = true;
+                                new_mode = Some(RuleAction::Direct);
                             }
                         });
                     }
-                    if mode_changed {
+                    if let Some(action) = new_mode {
+                        self.shared.config.write().default_action = action;
                         self.save_config();
                     }
                 });
@@ -726,30 +773,33 @@ impl CouldZeroApp {
     }
 
     fn render_rules_tab(&mut self, ui: &mut egui::Ui) {
-        let proxies = self.shared.config.read().proxies.clone();
+        let (proxies, mut default_action, mut block_quic) = {
+            let cfg = self.shared.config.read();
+            (
+                cfg.proxies.clone(),
+                cfg.default_action.clone(),
+                cfg.block_quic,
+            )
+        };
 
         let mut config_changed = false;
-        {
-            let mut cfg = self.shared.config.write();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("По умолчанию:").strong());
-                if render_action_combo(ui, "default_action_cb", &mut cfg.default_action, &proxies) {
-                    config_changed = true;
-                }
-
-                ui.separator();
-                if ui
-                    .checkbox(&mut cfg.block_quic, "Блокировать QUIC (UDP:443)")
-                    .on_hover_text(
-                        "Заставляет браузеры использовать TCP/TLS вместо UDP QUIC, чтобы корректно работали правила по сайтам.",
-                    )
-                    .changed()
-                {
-                    config_changed = true;
-                }
-            });
-        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("По умолчанию:").strong());
+            config_changed |=
+                render_action_combo(ui, "default_action_cb", &mut default_action, &proxies);
+            ui.separator();
+            config_changed |= ui
+                .checkbox(&mut block_quic, "Блокировать QUIC (UDP:443)")
+                .on_hover_text(
+                    "Заставляет браузеры использовать TCP/TLS вместо UDP QUIC, чтобы корректно работали правила по сайтам.",
+                )
+                .changed();
+        });
         if config_changed {
+            let mut cfg = self.shared.config.write();
+            cfg.default_action = default_action;
+            cfg.block_quic = block_quic;
+            drop(cfg);
             self.save_config();
         }
 
@@ -996,24 +1046,23 @@ impl CouldZeroApp {
 
         let mut remove_folder_id: Option<Uuid> = None;
         let mut remove_rule_id: Option<Uuid> = None;
-        let mut swap_indices: Option<(usize, usize)> = None;
-        let mut changed = false;
+        let mut swap_ids = None;
+        let mut folder_updates = Vec::new();
+        let mut rule_updates = Vec::new();
         let query = self.rule_search.trim().to_ascii_lowercase();
 
         {
-            let mut cfg = self.shared.config.write();
-            let folders_snapshot: Vec<(Uuid, String, bool)> = cfg
-                .folders
-                .iter()
-                .map(|f| (f.id, f.name.clone(), f.enabled))
-                .collect();
+            // Packet workers can keep reading the rules while egui lays out the list.
+            let cfg = self.shared.config.read();
 
             egui::ScrollArea::vertical()
                 .id_salt("active_rules_scroll")
                 .show(ui, |ui| {
-                    for (fid, fname, mut f_enabled) in folders_snapshot {
+                    for folder in &cfg.folders {
+                        let fid = folder.id;
+                        let mut f_enabled = folder.enabled;
                         let folder_name_match =
-                            !query.is_empty() && fname.to_ascii_lowercase().contains(&query);
+                            !query.is_empty() && folder.name.to_ascii_lowercase().contains(&query);
                         let has_matching_child = !query.is_empty()
                             && cfg
                                 .rules
@@ -1062,10 +1111,7 @@ impl CouldZeroApp {
                                         }
                                     }
                                     if ui.checkbox(&mut f_enabled, "").changed() {
-                                        if let Some(f) = cfg.folders.iter_mut().find(|f| f.id == fid) {
-                                            f.enabled = f_enabled;
-                                        }
-                                        changed = true;
+                                        folder_updates.push((fid, f_enabled));
                                     }
                                     let title_color = if is_highlighted {
                                         Color32::from_rgb(245, 220, 130)
@@ -1077,7 +1123,7 @@ impl CouldZeroApp {
                                     if ui
                                         .add(
                                             egui::Label::new(
-                                                RichText::new(&fname).strong().color(title_color),
+                                                RichText::new(&folder.name).strong().color(title_color),
                                             )
                                             .sense(egui::Sense::click()),
                                         )
@@ -1108,7 +1154,7 @@ impl CouldZeroApp {
 
                         if expanded {
                             ui.indent(fid, |ui| {
-                                for rule in cfg.rules.iter_mut().filter(|r| r.folder_id == Some(fid)) {
+                                for rule in cfg.rules.iter().filter(|r| r.folder_id == Some(fid)) {
                                     let rule_match = !query.is_empty() && rule_matches_query(rule, &query);
                                     let summary = rule_summary(rule);
                                     let act = action_label(&rule.action, proxies);
@@ -1132,8 +1178,9 @@ impl CouldZeroApp {
                                         .inner_margin(Margin::symmetric(8, 5))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
-                                                if ui.checkbox(&mut rule.enabled, "").changed() {
-                                                    changed = true;
+                                                let mut enabled = rule.enabled;
+                                                if ui.checkbox(&mut enabled, "").changed() {
+                                                    rule_updates.push((rule.id, enabled));
                                                 }
                                                 ui.label(
                                                     RichText::new(&rule.name)
@@ -1177,17 +1224,15 @@ impl CouldZeroApp {
                         }
                     }
 
-                    let standalone_indices: Vec<usize> = cfg
+                    let standalone: Vec<_> = cfg
                         .rules
                         .iter()
-                        .enumerate()
-                        .filter(|(_, r)| {
+                        .filter(|r| {
                             r.folder_id.is_none() && (query.is_empty() || rule_matches_query(r, &query))
                         })
-                        .map(|(i, _)| i)
                         .collect();
 
-                    if !standalone_indices.is_empty() && !cfg.folders.is_empty() {
+                    if !standalone.is_empty() && !cfg.folders.is_empty() {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("Отдельные правила")
@@ -1197,9 +1242,8 @@ impl CouldZeroApp {
                         ui.add_space(3.0);
                     }
 
-                    let st_len = standalone_indices.len();
-                    for (pos, &idx) in standalone_indices.iter().enumerate() {
-                        let rule = &mut cfg.rules[idx];
+                    let st_len = standalone.len();
+                    for (pos, &rule) in standalone.iter().enumerate() {
                         let summary = rule_summary(rule);
                         let act = action_label(&rule.action, proxies);
                         egui::Frame::new()
@@ -1209,8 +1253,9 @@ impl CouldZeroApp {
                             .inner_margin(Margin::symmetric(8, 6))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    if ui.checkbox(&mut rule.enabled, "").changed() {
-                                        changed = true;
+                                    let mut enabled = rule.enabled;
+                                    if ui.checkbox(&mut enabled, "").changed() {
+                                        rule_updates.push((rule.id, enabled));
                                     }
                                     ui.vertical(|ui| {
                                         ui.label(RichText::new(&rule.name).strong().size(12.5));
@@ -1233,10 +1278,10 @@ impl CouldZeroApp {
                                                 remove_rule_id = Some(rule.id);
                                             }
                                             if pos + 1 < st_len && ui.small_button("↓").clicked() {
-                                                swap_indices = Some((idx, standalone_indices[pos + 1]));
+                                                swap_ids = Some((rule.id, standalone[pos + 1].id));
                                             }
                                             if pos > 0 && ui.small_button("↑").clicked() {
-                                                swap_indices = Some((idx, standalone_indices[pos - 1]));
+                                                swap_ids = Some((rule.id, standalone[pos - 1].id));
                                             }
                                             ui.label(
                                                 RichText::new(act)
@@ -1250,28 +1295,47 @@ impl CouldZeroApp {
                         ui.add_space(3.0);
                     }
                 });
+        }
 
+        if folder_updates.is_empty()
+            && rule_updates.is_empty()
+            && remove_folder_id.is_none()
+            && remove_rule_id.is_none()
+            && swap_ids.is_none()
+        {
+            return;
+        }
+        {
+            let mut cfg = self.shared.config.write();
+            for (id, enabled) in folder_updates {
+                if let Some(folder) = cfg.folders.iter_mut().find(|f| f.id == id) {
+                    folder.enabled = enabled;
+                }
+            }
+            for (id, enabled) in rule_updates {
+                if let Some(rule) = cfg.rules.iter_mut().find(|r| r.id == id) {
+                    rule.enabled = enabled;
+                }
+            }
             if let Some(fid) = remove_folder_id {
                 cfg.remove_folder(fid);
                 self.expanded_folders.remove(&fid);
                 if self.selected_folder_id == Some(fid) {
                     self.selected_folder_id = None;
                 }
-                changed = true;
             }
             if let Some(rid) = remove_rule_id {
                 cfg.rules.retain(|r| r.id != rid);
-                changed = true;
             }
-            if let Some((a, b)) = swap_indices {
-                cfg.rules.swap(a, b);
-                changed = true;
+            if let Some((a, b)) = swap_ids {
+                let first = cfg.rules.iter().position(|r| r.id == a);
+                let second = cfg.rules.iter().position(|r| r.id == b);
+                if let (Some(i), Some(j)) = (first, second) {
+                    cfg.rules.swap(i, j);
+                }
             }
         }
-
-        if changed {
-            self.save_config();
-        }
+        self.save_config();
     }
 
     fn render_log_tab(&mut self, ui: &mut egui::Ui) {
@@ -1370,6 +1434,7 @@ impl CouldZeroApp {
 impl eframe::App for CouldZeroApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.tray.ensure_app_hwnd();
+        self.poll_engine_transition();
 
         while let Some(action) = self.tray.poll_action() {
             match action {
@@ -1430,7 +1495,7 @@ impl eframe::App for CouldZeroApp {
             .unwrap()
             .values()
             .any(|v| matches!(v, TestState::Testing));
-        if is_testing {
+        if is_testing || self.engine_transition.is_some() {
             ctx.request_repaint_after(Duration::from_millis(300));
         } else if self.engine.is_some() {
             ctx.request_repaint_after(Duration::from_millis(750));
@@ -1463,6 +1528,12 @@ impl eframe::App for CouldZeroApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Keep the runtime alive until a pending stop finishes or a new tunnel can be closed.
+        if let Some(transition) = self.engine_transition.take() {
+            if let Ok(Ok(Some(handle))) = transition.result.recv() {
+                self.engine = Some(handle);
+            }
+        }
         if let Some(mut handle) = self.engine.take() {
             handle.stop();
         }
